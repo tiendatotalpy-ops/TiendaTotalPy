@@ -1,6 +1,6 @@
 // netlify/functions/whatsapp-gastos.mjs
 // Bot de WhatsApp para cargar gastos/ingresos en la caja de Tienda Total.
-// Flujo: le escribís "gasté 80 mil en nafta" → Claude lo interpreta → te pide confirmación
+// Flujo: le escribís "gasté 80 mil en nafta" → lo interpreta por reglas (sin IA, sin costo) → te pide confirmación
 // → al decir "sí" lo guarda en Firebase (movimientos/), con el mismo formato que usa la app.
 //
 // Variables de entorno (Netlify → Site configuration → Environment variables):
@@ -9,13 +9,11 @@
 //   WA_PHONE_ID       "Phone number ID" del número de prueba de Meta
 //   WA_APP_SECRET     "App secret" de la app de Meta (valida que los mensajes vengan de Meta)
 //   WA_ALLOWED        tu número, solo dígitos con código de país (ej: 595981123456); varios separados por coma
-//   ANTHROPIC_API_KEY clave de la API de Claude
 
 import crypto from 'node:crypto';
 
 const DB = 'https://tienda-total-py-default-rtdb.firebaseio.com';
 const GRAPH = 'https://graph.facebook.com/v21.0';
-const MODEL = 'claude-haiku-5-5';
 const PENDIENTE_MAX_MIN = 60;
 
 // Mismos rubros base que la app (por si config/rubros* todavía no existe)
@@ -59,37 +57,110 @@ async function leerRubros() {
   return { gasto: lista(g, RUB_GASTO_BASE), ingreso: lista(i, RUB_INGRESO_BASE) };
 }
 
-// ── Claude interpreta el mensaje ──
+// ── Interpretación por reglas (sin IA, sin costo) ──
+const NUMW = { un: 1, una: 1, uno: 1, dos: 2, tres: 3, cuatro: 4, cinco: 5, seis: 6, siete: 7, ocho: 8, nueve: 9, diez: 10 };
+const numTok = '(\\d+(?:[.,]\\d+)?|un|una|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez)';
+const aNum = s => NUMW[s] ?? parseFloat(String(s).replace(',', '.'));
+
+// devuelve { monto, resto } (resto = texto sin la parte del monto) o null
+function parseMonto(t) {
+  let m;
+  if ((m = t.match(/\bmedio palo\b/))) return { monto: 500000, resto: t.replace(m[0], ' ') };
+  if ((m = t.match(new RegExp(`(?:${numTok}\\s*)?\\b(?:palos?|millon(?:es)?)\\b`)))) return { monto: Math.round((m[1] ? aNum(m[1]) : 1) * 1e6), resto: t.replace(m[0], ' ') };
+  if ((m = t.match(new RegExp(`(?:${numTok}\\s*)?\\blucas?\\b`)))) return { monto: Math.round((m[1] ? aNum(m[1]) : 1) * 1000), resto: t.replace(m[0], ' ') };
+  if ((m = t.match(/(\d+(?:[.,]\d+)?)\s*(?:mil|k)\b/))) return { monto: Math.round(aNum(m[1]) * 1000), resto: t.replace(m[0], ' ') };
+  if ((m = t.match(/\d{1,3}(?:\.\d{3})+/))) return { monto: parseInt(m[0].replace(/\./g, ''), 10), resto: t.replace(m[0], ' ') };
+  const nums = [...t.matchAll(/\d+/g)].map(x => x[0]);
+  if (nums.length) { const big = nums.sort((a, b) => b.length - a.length)[0]; let v = parseInt(big, 10); if (v < 1000) v *= 1000; /* "80" = 80 mil */ return { monto: v, resto: t.replace(big, ' ') }; }
+  return null;
+}
+
+const RE_INGRESO = /\b(me pago|me pagaron|me pagan|me pagó|cobre|cobramos|cobro|me transfirio|me transfirieron|me deposito|me depositaron|recibi|entro|entraron|ingreso|vendi|venta)\b/;
+const RE_GASTO = /\b(gaste|gastamos|gasto|pague|pagamos|pago|compre|compramos|saque|invertí|invertimos|me cobraron)\b/;
+
+const KW_GASTO = {
+  combustible: /\b(nafta|combustible|diesel|gasoil|gasolina|shell|copetrol|petropar|surtidor)\b/,
+  publicidad: /\b(publicidad|ads|anuncios?|campana|campanas|meta|facebook|instagram|google|tiktok|pauta)\b/,
+  envios: /\b(delivery|envios?|flete|fletes|moto|motoboy|courier|encomienda)\b/,
+  proveedores: /\b(proveedor|proveedores|mercaderia|stock|mayorista|compra de mercaderia)\b/,
+  comida: /\b(comida|almuerzo|cena|desayuno|merienda|super|supermercado|pizza|hamburguesa|cafe|restaurante|resto|asado|helado|panaderia)\b/,
+  salidas: /\b(salida|salidas|bar|cine|boliche|cerveza|cervezas|birra|trago|tragos|fiesta)\b/,
+  ande: /\b(ande|luz|agua|essap|internet|wifi|tigo|claro|personal|vox|servicios?)\b/,
+  pago_gnb: /\b(pago|pague|pagamos|cancele)\s+(de\s+)?(la\s+)?tarjeta\b|\btarjeta\s+gnb\b.*\b(pago|pague)\b/,
+  obra_social: /\b(obra social|ips|seguro medico|prepaga|medico|farmacia)\b/,
+};
+const KW_INGRESO = {
+  rendicion: /\b(rendicion|rendiciones)\b/,
+  servicios: /\b(crearte|mgm|cafeteria|cafebreria|servicios?|honorarios|comision|comisiones|anuncios|publicidad|ads|web|pagina)\b/,
+  transf_cliente: /\b(cliente|clientes|transferencia cliente)\b/,
+};
+
+function detectarRubro(t, categoria, lista) {
+  const kw = categoria === 'ingreso' ? KW_INGRESO : KW_GASTO;
+  const orden = categoria === 'gasto' ? ['pago_gnb', ...Object.keys(kw).filter(k => k !== 'pago_gnb')] : Object.keys(kw);
+  for (const id of orden) if (kw[id].test(t) && lista.some(r => r.id === id)) return id;
+  // rubros propios de la app: palabra del nombre/id presente en el mensaje
+  for (const r of lista) {
+    if (r.id === 'varios') continue;
+    const palabras = norm(`${r.nombre} ${r.id}`).split(/[^a-z0-9]+/).filter(w => w.length >= 5 && !['pago', 'tarjeta', 'otros', 'varios', 'servicios'].includes(w));
+    if (palabras.some(w => new RegExp(`\\b${w}\\b`).test(t))) return r.id;
+  }
+  return null;
+}
+
+function detectarMet(t) {
+  if (/\b(pago|pague|pagamos)\s+(de\s+)?(la\s+)?tarjeta\b/.test(t)) return null;
+  if (/\b(tarjeta|gnb|credito)\b/.test(t)) return 'gnb';
+  if (/\b(transferencia|transf|transferi|transferencia|banco|ueno|continental|giro|qr|alias|deposito)\b/.test(t)) return 'tr';
+  if (/\b(efectivo|cash|billete|billetes)\b/.test(t)) return 'ef';
+  return null;
+}
+
+function detectarFecha(t) {
+  const dias = /\banteayer\b/.test(t) ? 2 : /\bayer\b/.test(t) ? 1 : 0;
+  if (!dias) return null;
+  const d = new Date(hoyPY() + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() - dias);
+  return d.toISOString().slice(0, 10);
+}
+
+function limpiarDesc(resto) {
+  let s = resto
+    .replace(RE_INGRESO, ' ').replace(RE_GASTO, ' ')
+    .replace(/\b(con|en|por|de|a)\s+(la\s+)?(tarjeta( de credito)?|gnb|efectivo|transferencia|transf|banco|ueno|continental)\b/g, ' ')
+    .replace(/\b(ayer|anteayer|hoy)\b/g, ' ')
+    .replace(/\b(gs|guaranies|guarani)\b|[$₲,;:.!¡¿?]/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+  for (let i = 0; i < 4; i++) s = s.replace(/^(en|de|del|por|para|a|al|el|la|los|las|un|una|unos|unas|me|le|que|fue|fueron|eran|era)\s+/, '').trim();
+  s = s.replace(/\s+(en|de|por|para|a|el|la|con)$/, '').trim();
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
+}
+
+// Devuelve el mismo JSON que antes devolvía Claude: {accion,categoria,monto,rubroId,desc,met,fecha,pregunta}
 async function interpretar(texto, pendiente, rubros) {
-  const system = `Sos el asistente que carga movimientos de caja de Tienda Total PY (Paraguay, moneda: guaraníes, Gs).
-Hoy es ${hoyPY()} (zona America/Asuncion). Interpretá el mensaje y respondé SOLO con un JSON, sin texto extra.
+  const t = norm(texto).replace(/\s+/g, ' ');
+  const hayVerbo = RE_INGRESO.test(t) || RE_GASTO.test(t);
+  const pm = parseMonto(t);
 
-Formato:
-{"accion":"cargar"|"preguntar","categoria":"gasto"|"ingreso","monto":número entero en guaraníes,"rubroId":"id de la lista","desc":"descripción corta","met":"ef"|"tr"|"gnb","fecha":"YYYY-MM-DD","pregunta":"solo si accion=preguntar"}
+  // corrección de un movimiento pendiente ("eran 90 mil", "fue con tarjeta", "es de combustible")
+  if (pendiente && !hayVerbo) {
+    const m = { ...pendiente };
+    let cambio = false;
+    if (pm && pm.monto > 0) { m.monto = pm.monto; cambio = true; }
+    const met = detectarMet(t); if (met) { m.met = met; cambio = true; }
+    const rub = detectarRubro(t, m.categoria, rubros[m.categoria]) || (/\b(varios|otros)\b/.test(t) ? 'varios' : null); if (rub) { m.rubroId = rub; cambio = true; }
+    const fecha = detectarFecha(t); if (fecha) { m.fecha = fecha; cambio = true; }
+    if (cambio) return { accion: 'cargar', categoria: m.categoria, monto: m.monto, rubroId: m.rubroId, desc: m.desc, met: m.met, fecha: m.fecha };
+  }
 
-Reglas:
-- Montos: "80 mil"/"80k"/"80.000" = 80000; "luca" = 1000; "palo" = 1.000.000; "medio palo" = 500000. Siempre número entero.
-- Gasto = plata que sale (gasté, pagué, compré). Ingreso = plata que entra (me pagaron, cobré, entró, me transfirieron).
-- rubroId: elegí el más adecuado de la lista de su categoría. Si ninguno encaja, "varios".
-- desc: breve y clara, siempre completa (ej: "nafta", "almuerzo con cliente"). Nunca vacía.
-- met: ef = efectivo; tr = transferencia/banco/ueno/Continental; gnb = tarjeta GNB o tarjeta de crédito. Si no lo dice: gasto → "ef", ingreso → "tr".
-- fecha: hoy salvo que diga "ayer", "anteayer" o una fecha.
-- Si falta el monto o no se entiende qué es, accion="preguntar" con una pregunta corta en español.
-${pendiente ? `\nHay un movimiento pendiente de confirmar: ${JSON.stringify(pendiente)}\nSi el mensaje lo corrige (ej: "fue con tarjeta", "eran 90 mil"), devolvé el movimiento COMPLETO ya corregido.` : ''}
-
-Rubros de gasto: ${JSON.stringify(rubros.gasto.map(r => ({ id: r.id, nombre: r.nombre })))}
-Rubros de ingreso: ${JSON.stringify(rubros.ingreso.map(r => ({ id: r.id, nombre: r.nombre })))}`;
-
-  const r = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: { 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-    body: JSON.stringify({ model: MODEL, max_tokens: 400, system, messages: [{ role: 'user', content: texto }] }),
-  });
-  if (!r.ok) throw new Error('Claude API ' + r.status + ' ' + (await r.text()));
-  const out = (await r.json()).content?.[0]?.text || '';
-  const m = out.match(/\{[\s\S]*\}/);
-  if (!m) throw new Error('Respuesta sin JSON: ' + out);
-  return JSON.parse(m[0]);
+  if (!pm || !(pm.monto > 0)) {
+    return { accion: 'preguntar', pregunta: 'No entendí el monto. Escribilo así: "gasté 80 mil en nafta" o "me pagó Crearte 500 mil".' };
+  }
+  const categoria = RE_INGRESO.test(t) ? 'ingreso' : 'gasto';
+  const rubroId = detectarRubro(t, categoria, rubros[categoria]) || 'varios';
+  const met = detectarMet(t) || (categoria === 'gasto' ? 'ef' : 'tr');
+  const fecha = detectarFecha(t) || hoyPY();
+  const desc = limpiarDesc(pm.resto);
+  return { accion: 'cargar', categoria, monto: pm.monto, rubroId, desc, met, fecha };
 }
 
 // Valida lo que devolvió Claude y lo deja en el formato de la app
