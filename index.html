@@ -4082,7 +4082,7 @@ function renderProdList(){
       <div class="prod-body">
         <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px">
           <div style="flex:1;min-width:0">
-            <div class="prod-name" style="overflow-wrap:break-word;word-break:break-word">${p.nombre}${p.codigo?` <span style="font-size:calc(var(--fs-mult,1)*12px);color:var(--muted);font-weight:400">[${p.codigo}]</span>`:''}</div>
+            <div class="prod-name" style="overflow-wrap:break-word;word-break:break-word">${p.nombre}${(p.codigo||(p.variantes||[]).some(v=>v.codigo))?` <span style="font-size:calc(var(--fs-mult,1)*12px);color:var(--muted);font-weight:400">[${p.codigo||[...new Set((p.variantes||[]).map(v=>v.codigo).filter(Boolean))].join(' / ')}]</span>`:''}</div>
             ${p.proveedor?`<div style="font-size:calc(var(--fs-mult,1)*12px);color:var(--muted)">${p.proveedor}</div>`:''}
           </div>
           <div style="display:flex;gap:4px;flex-shrink:0">
