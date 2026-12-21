@@ -3150,6 +3150,7 @@ async function quitarRecordar(){
 async function recordatorioListo(k){
   await fbSet('pedidos/'+k+'/recordarHecho',true);
   renderRecordatorios();
+  if(typeof renderLeads==='function')renderLeads();
 }
 // Leads con recordatorio vencido o de hoy (y que siguen sin cerrarse)
 function recordatoriosPendientes(){
@@ -3344,9 +3345,11 @@ function ldHora(p){
   try{return new Date(iso).toLocaleTimeString('es-PY',{hour:'2-digit',minute:'2-digit',timeZone:'America/Asuncion'});}catch(e){return '';}
 }
 function ldFechaCorta(f){if(!f)return '-';const[y,m,d]=f.split('-');return d+'/'+m;}
+// Lead con recordatorio activo: sale de Pendientes y queda en la lista Recordatorios hasta que se marque Listo
+function enRecordatorio(p){return !!(p&&p.recordar&&!p.recordarHecho&&p.estado==='tomado');}
 function actualizarBadgeLeads(){
   const b=document.getElementById('nav-leads-badge');if(!b)return;
-  const n=pedidos.filter(p=>p.estado==='tomado').length;
+  const n=pedidos.filter(p=>p.estado==='tomado'&&!enRecordatorio(p)).length;
   b.style.display=n?'inline-block':'none';b.textContent=n;
 }
 function setLdVista(v){ldVista=v;renderLeads();}
@@ -3356,12 +3359,13 @@ function renderLeads(){
   const f=fEl.value;
   try{renderRecordatorios();}catch(e){console.error(e);}
   actualizarBadgeLeads();
-  const pend=pedidos.filter(p=>p.estado==='tomado');
+  const pend=pedidos.filter(p=>p.estado==='tomado'&&!enRecordatorio(p));
+  const recs=pedidos.filter(enRecordatorio).sort((a,b)=>a.recordar.localeCompare(b.recordar));
   const entregasDia=pedidos.filter(p=>esVenta(p)&&(p.fechaEntrega||p.fecha)===f);
   const conf=entregasDia;
   const canc=pedidos.filter(p=>p.estado==='rechazado'&&(p.fecha===f||p.fechaResolucion===f));
   const todos=pedidos.filter(p=>p.fecha===f);
-  const pills=[['pendientes','Pendientes',pend.length],['confirmados','Confirmados',conf.length],['cancelados','Cancelados',canc.length],['todos','Entraron este día',todos.length]];
+  const pills=[['pendientes','Pendientes',pend.length],['recordatorios','⏰ Recordatorios',recs.length],['confirmados','Confirmados',conf.length],['cancelados','Cancelados',canc.length],['todos','Entraron este día',todos.length]];
   document.getElementById('ld-pills').innerHTML=pills.map(([k,t,n])=>`<button class="ld-pill ${ldVista===k?'active':''}" onclick="setLdVista('${k}')">${t}<span class="ld-n">${n}</span></button>`).join('');
   // Resumen por delivery (entregas del día seleccionado)
   const cajas=[...LD_DELIVERIES,'sin'];
@@ -3372,7 +3376,8 @@ function renderLeads(){
     return `<div class="ld-del ${ldVista==='del:'+k?'active':''}" onclick="setLdVista('del:${k}')"><div class="ld-del-name">${nom}</div><div class="ld-del-n">${lista.length}</div><div class="ld-del-mt">Mañana ${m} · Tarde ${t}</div></div>`;
   }).join('');
   let lista=[],titulo='';
-  if(ldVista==='pendientes'){lista=pend;titulo='Pendientes de confirmar (todas las fechas)';}
+  if(ldVista==='recordatorios'){lista=recs;titulo='Para escribirles más adelante (ordenados por fecha)';}
+  else if(ldVista==='pendientes'){lista=pend;titulo='Pendientes de confirmar (todas las fechas)';}
   else if(ldVista==='confirmados'){lista=conf;titulo='Confirmados para entregar el '+ldFechaCorta(f);}
   else if(ldVista==='cancelados'){lista=canc;titulo='Cancelados del '+ldFechaCorta(f);}
   else if(ldVista==='todos'){lista=todos;titulo='Todos los que entraron el '+ldFechaCorta(f);}
@@ -3384,7 +3389,7 @@ function renderLeads(){
     const ord={manana:0,tarde:1};
     lista=[...lista].sort((a,b)=>(ord[a.turno]??2)-(ord[b.turno]??2));
   }
-  if(!ldVista.startsWith('del:'))lista=[...lista].sort((a,b)=>((b.fecha||'')+(b.creadoEn||'')+String(b.numero||'').padStart(6,'0')).localeCompare((a.fecha||'')+(a.creadoEn||'')+String(a.numero||'').padStart(6,'0')));
+  if(!ldVista.startsWith('del:')&&ldVista!=='recordatorios')lista=[...lista].sort((a,b)=>((b.fecha||'')+(b.creadoEn||'')+String(b.numero||'').padStart(6,'0')).localeCompare((a.fecha||'')+(a.creadoEn||'')+String(a.numero||'').padStart(6,'0')));
   const tot=lista.reduce((s,p)=>s+(p.montoFinal||0),0);
   document.getElementById('ld-titulo').textContent=`${titulo} · ${lista.length} pedido${lista.length===1?'':'s'} · ${fmt(tot)}`;
   document.getElementById('ld-list').innerHTML=lista.length?lista.map(ldCard).join(''):'<div class="empty">No hay pedidos acá</div>';
