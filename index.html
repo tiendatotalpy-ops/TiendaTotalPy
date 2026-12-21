@@ -784,6 +784,8 @@ body.theme-light .mb-label{color:var(--teal-d)}
     </div>
   </div>
 
+  <div id="recordatorios-dash"></div>
+
   <!-- RESUMEN DEL DÍA -->
   <div class="mb-card">
     <div class="mb-row" style="margin-bottom:10px">
@@ -866,6 +868,7 @@ body.theme-light .mb-label{color:var(--teal-d)}
 <div class="page" id="page-leads">
   <div class="mb-shell">
   <div class="mb-header"><div><div class="mb-h-title">Leads</div><div class="mb-h-sub">Pedidos que entran de Shopify y a mano</div></div></div>
+  <div id="recordatorios-leads"></div>
   <div class="date-selector" style="margin-bottom:10px"><input type="date" id="ld-fecha" onchange="renderLeads()"></div>
   <div class="ld-pills" id="ld-pills"></div>
   <div class="mb-label" style="margin:2px 0 6px">Entregas del día por delivery</div>
@@ -1244,6 +1247,20 @@ body.theme-light .mb-label{color:var(--teal-d)}
     <div class="form-group"><input type="date" id="reprogramar-fecha"></div>
     <button class="btn btn-green" onclick="confirmarReprogramar()">Confirmar nueva fecha</button>
     <button class="kb-sheet-close" onclick="cerrarReprogramar()">Cancelar</button>
+  </div>
+</div>
+
+<!-- Recordarme escribirle a un lead en una fecha -->
+<div class="kb-sheet-backdrop" id="recordar-backdrop" onclick="if(event.target===this)cerrarRecordar()">
+  <div class="kb-sheet">
+    <div class="kb-sheet-handle"></div>
+    <div class="kb-sheet-title">Recordarme escribirle</div>
+    <div class="kb-sheet-sub" style="margin-bottom:14px">Ese día la app te avisa para que le escribas</div>
+    <div class="form-group"><input type="date" id="recordar-fecha"></div>
+    <div class="form-group"><input type="text" id="recordar-nota" placeholder="Nota (opcional): qué quería, qué le ofreciste..."></div>
+    <button class="btn btn-green" onclick="confirmarRecordar()">Guardar recordatorio</button>
+    <button class="kb-sheet-close" id="recordar-quitar" onclick="quitarRecordar()" style="display:none">Quitar recordatorio</button>
+    <button class="kb-sheet-close" onclick="cerrarRecordar()">Cancelar</button>
   </div>
 </div>
 
@@ -1887,6 +1904,7 @@ function renderStockDash(){
   st('ds-stock-sub',`A precio de venta: ${fmt(v)}`);
 }
 function renderDashboard(){
+  try{renderRecordatorios();}catch(e){console.error(e);}
   try{renderResumenDia();}catch(e){console.error(e);}
   try{renderStockDash();}catch(e){console.error(e);}
   const hoyStr=today();
@@ -3094,6 +3112,73 @@ async function repararFechasResolucion(){
   }
   showToast(`${afectados.length+conDomingo.length} pedido(s) reparado(s)`);
 }
+// ── Recordatorios: "escribile a este lead el día X" ──
+let _recordarId=null;
+function abrirRecordar(id){
+  _recordarId=id;
+  const p=pedidos.find(x=>ldKey(x)===id);if(!p)return;
+  document.getElementById('recordar-fecha').value=p.recordar&&!p.recordarHecho?p.recordar:addDays(today(),7);
+  document.getElementById('recordar-nota').value=p.recordarNota||'';
+  document.getElementById('recordar-quitar').style.display=p.recordar&&!p.recordarHecho?'block':'none';
+  document.getElementById('recordar-backdrop').classList.add('show');
+}
+function cerrarRecordar(){document.getElementById('recordar-backdrop').classList.remove('show');_recordarId=null;}
+async function confirmarRecordar(){
+  if(!_recordarId)return;
+  const f=document.getElementById('recordar-fecha').value;
+  if(!f){showToast('Elegí una fecha');return;}
+  const p=pedidos.find(x=>ldKey(x)===_recordarId);if(!p)return;
+  const fk=ldKey(p);
+  await fbSet('pedidos/'+fk+'/recordar',f);
+  await fbSet('pedidos/'+fk+'/recordarHecho',false);
+  await fbSet('pedidos/'+fk+'/recordarNota',document.getElementById('recordar-nota').value.trim());
+  showToast('⏰ Te aviso el '+ldFechaCorta(f));
+  cerrarRecordar();
+  if(typeof renderLeads==='function')renderLeads();
+}
+async function quitarRecordar(){
+  if(!_recordarId)return;
+  const p=pedidos.find(x=>ldKey(x)===_recordarId);if(!p)return;
+  const fk=ldKey(p);
+  await fbSet('pedidos/'+fk+'/recordar',null);
+  await fbSet('pedidos/'+fk+'/recordarNota',null);
+  await fbSet('pedidos/'+fk+'/recordarHecho',null);
+  showToast('Recordatorio quitado');
+  cerrarRecordar();
+  if(typeof renderLeads==='function')renderLeads();
+}
+async function recordatorioListo(k){
+  await fbSet('pedidos/'+k+'/recordarHecho',true);
+  renderRecordatorios();
+}
+// Leads con recordatorio vencido o de hoy (y que siguen sin cerrarse)
+function recordatoriosPendientes(){
+  const hoy=today();
+  return pedidos.filter(p=>p.recordar&&!p.recordarHecho&&p.recordar<=hoy&&p.estado!=='rechazado'&&p.estado!=='entregado')
+    .sort((a,b)=>a.recordar.localeCompare(b.recordar));
+}
+function renderRecordatorios(){
+  const lista=recordatoriosPendientes();
+  const hoy=today();
+  const html=lista.length?`<div class="mb-card" style="border:1px solid var(--yellow);margin-bottom:12px">
+    <div class="mb-label" style="margin:0 0 8px;color:var(--yellow)">⏰ Para escribir hoy (${lista.length})</div>
+    ${lista.map(p=>{
+      const k=ldKey(p);
+      const tel=(p.telefono||'').replace(/'/g,'');
+      const atras=p.recordar<hoy?` · <b style="color:var(--red)">pendiente desde el ${ldFechaCorta(p.recordar)}</b>`:'';
+      return `<div class="ld-card ld-tom" style="margin-bottom:8px">
+        <div class="ld-cli">${p.cliente||'Sin nombre'}</div>
+        <div class="ld-sub">${p.ciudad||'-'}${atras}</div>
+        <div class="ld-res">${p.recordarNota?'📝 '+p.recordarNota+'<br>':''}${p.resumen||''}</div>
+        <div class="ld-row">
+          <button class="ld-b b-wa" onclick="contactarClienteWA('${tel}')">WhatsApp</button>
+          <button class="ld-b" onclick="recordatorioListo('${k}')">✓ Listo</button>
+          <button class="ld-b" onclick="abrirRecordar('${k}')">Posponer</button>
+        </div>
+      </div>`;}).join('')}
+  </div>`:'';
+  ['recordatorios-dash','recordatorios-leads'].forEach(id=>{const el=document.getElementById(id);if(el)el.innerHTML=html;});
+}
 let _reprogramarId=null;
 function abrirReprogramar(id){
   _reprogramarId=id;
@@ -3269,6 +3354,7 @@ function renderLeads(){
   const fEl=document.getElementById('ld-fecha');if(!fEl)return;
   if(!fEl.value)fEl.value=today();
   const f=fEl.value;
+  try{renderRecordatorios();}catch(e){console.error(e);}
   actualizarBadgeLeads();
   const pend=pedidos.filter(p=>p.estado==='tomado');
   const entregasDia=pedidos.filter(p=>esVenta(p)&&(p.fechaEntrega||p.fecha)===f);
@@ -3325,6 +3411,7 @@ function ldCard(p){
       <button class="ld-b b-conf ${(est==='confirmado'||est==='entregado')&&(p.fechaEntrega||p.fecha)===proximoDiaEntrega()?'on':''}" onclick="ldManana('${k}')">Mañana</button>
       <button class="ld-b b-canc ${est==='rechazado'?'on':''}" onclick="ldEstado('${k}','rechazado')">Cancelar</button>
       <button class="ld-b" onclick="abrirReprogramar('${k}')">Reprogramar</button>
+      <button class="ld-b ${p.recordar&&!p.recordarHecho?'on':''}" onclick="abrirRecordar('${k}')">${p.recordar&&!p.recordarHecho?'⏰ '+ldFechaCorta(p.recordar):'⏰ Recordar'}</button>
       <button class="ld-b" onclick="ldEditar('${k}')">Editar</button>
       <button class="ld-b" onclick="ldCopiarPedido('${k}')">Copiar pedido</button>
     </div>
